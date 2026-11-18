@@ -1,0 +1,24 @@
+# Build outputs
+/out/
+/android/assets/
+
+# ADB keys generated at build time (or copied from your machine)
+/keys/
+
+# Local signing material — never commit
+/signing/
+*.jks
+*.keystore
+*.pk8
+*.p12
+*.pem
+
+# SDK / JDK checkouts and editor files
+/sdk/
+/local.properties
+.DS_Store
+*.swp
+*~
+.idea/
+*.iml
+.vscode/

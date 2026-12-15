@@ -12,9 +12,15 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	_ "time/tzdata" // Android has no Go-readable zoneinfo; needed for local log times
 )
 
 const logTag = "TzAuto"
+
+var extraDNS []string
+
+// how long to wait for the user to accept the "Allow USB debugging" prompt
+var offerWait = 90 * time.Second
 
 var tzRe = regexp.MustCompile(`^[A-Za-z_]+(/[A-Za-z0-9_+-]+)+$`)
 
@@ -25,7 +31,62 @@ func main() {
 	printOnly := flag.Bool("print", false, "print IP timezone and exit")
 	once := flag.Bool("once", false, "do not retry on failure")
 	offerKey := flag.Bool("offer-key", false, "offer the public key if auth fails (may show a prompt)")
+	mode := flag.String("mode", "tz", "tz | job (hotel Wi-Fi + portal check + tz fix + DNS + daily tidy) | tidy | portal | hotel")
+	dns := flag.String("dns", "", "comma-separated DNS servers of the active network (from Android)")
+	statePath := flag.String("state", "state.json", "job state file")
+	probe := flag.String("probe-url", "", "override captive-portal probe URL (testing)")
+	validated := flag.String("validated", "", "Android says the active network is validated: yes | no")
+	dryOpen := flag.Bool("dry-open", false, "log the portal URL instead of opening it")
+	dryHotel := flag.Bool("dry-run", false, "hotel Wi-Fi: log what it would join instead of joining")
+	hotelStatus := flag.String("hotel-status", "", "testing: file with fake `cmd wifi status` output")
+	hotelScan := flag.String("hotel-scan", "", "testing: file with fake `cmd wifi list-scan-results` output")
+	hotelSaved := flag.String("hotel-saved", "", "testing: file with fake `cmd wifi list-networks` output")
+	ow := flag.Duration("offer-wait", 90*time.Second, "how long to wait for the key prompt to be accepted")
 	flag.Parse()
+	offerWait = *ow
+	for _, d := range strings.Split(*dns, ",") {
+		if net.ParseIP(strings.Trim(strings.TrimSpace(d), "[]")) != nil {
+			extraDNS = append(extraDNS, strings.TrimSpace(d))
+		}
+	}
+
+	if *mode != "tz" {
+		probes := defaultProbes
+		if *probe != "" {
+			probes = []string{*probe}
+		}
+		hopts := hotelOpts{dryRun: *dryHotel, statusFile: *hotelStatus, scanFile: *hotelScan, savedFile: *hotelSaved}
+		sh := newAdbShell(*keyPath, *adbAddr)
+		if *offerKey {
+			sh = newAdbShellOffer(*keyPath, *adbAddr)
+		}
+		switch *mode {
+		case "adbcheck":
+			out, rc, err := sh("echo tzauto-adb-ok")
+			fmt.Printf("adbcheck: rc=%d err=%v out=%s\n", rc, err, strings.TrimSpace(out))
+			if err != nil || !strings.Contains(out, "tzauto-adb-ok") {
+				os.Exit(2)
+			}
+			return
+		case "job":
+			os.Exit(runJob(jobOpts{statePath: *statePath, probes: probes, sh: sh, clock: stickClock, noOpen: *dryOpen,
+				validated: *validated, netDNS: extraDNS, hotel: hopts,
+				tzFix: func() error { return tzLoop(*keyPath, *adbAddr, *forceAdb, *offerKey, 3*time.Minute) }}))
+		case "tidy":
+			os.Exit(runJob(jobOpts{statePath: *statePath, probes: probes, sh: sh, clock: stickClock, noOpen: true, forceTidy: true, skipDNS: true, skipHotel: true}))
+		case "portal":
+			os.Exit(runJob(jobOpts{statePath: *statePath, probes: probes, sh: sh, clock: stickClock, noOpen: *dryOpen, skipTidy: true, skipDNS: true, skipHotel: true}))
+		case "hotel":
+			st := loadState(*statePath)
+			hopts.validated = *validated
+			wait := handleHotel(sh, st, hopts)
+			saveState(*statePath, st)
+			fmt.Printf("hotel: followup=%v\n", wait)
+			return
+		default:
+			fatal("unknown mode %q", *mode)
+		}
+	}
 
 	if *printOnly {
 		tz, err := lookupTimezone(15 * time.Second)
@@ -36,21 +97,26 @@ func main() {
 		return
 	}
 
-	deadline := time.Now().Add(8 * time.Minute)
+	window := 8 * time.Minute
 	if *once {
-		deadline = time.Now().Add(20 * time.Second)
+		window = 20 * time.Second
 	}
+	if err := tzLoop(*keyPath, *adbAddr, *forceAdb, *offerKey, window); err != nil {
+		fatal("giving up: %v", err)
+	}
+}
+
+func tzLoop(keyPath, adbAddr string, forceAdb, offerKey bool, window time.Duration) error {
+	deadline := time.Now().Add(window)
 	backoff := 5 * time.Second
-	var last error
 	for {
-		err := runOnce(*keyPath, *adbAddr, *forceAdb, *offerKey)
+		err := runOnce(keyPath, adbAddr, forceAdb, offerKey)
 		if err == nil {
-			return
+			return nil
 		}
-		last = err
 		logf("attempt failed: %v", err)
-		if *once || time.Now().Add(backoff).After(deadline) {
-			fatal("giving up: %v", last)
+		if time.Now().Add(backoff).After(deadline) {
+			return err
 		}
 		logf("retrying in %s", backoff)
 		time.Sleep(backoff)
@@ -198,6 +264,9 @@ func dnsServers() []string {
 			add(string(b))
 		}
 	}
+	for _, d := range extraDNS {
+		add(d)
+	}
 	add("8.8.8.8:53")
 	add("1.1.1.1:53")
 	add("9.9.9.9:53")
@@ -258,7 +327,7 @@ func httpGetTZ(host, path, kind string, timeout time.Duration) (string, error) {
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(timeout))
-	req := fmt.Sprintf("GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: TzAuto/1.0\r\nAccept: application/json,text/plain,*/*\r\nConnection: close\r\n\r\n", path, strings.Split(host, ":")[0])
+	req := fmt.Sprintf("GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: TravelStickTZ/1.0\r\nAccept: application/json,text/plain,*/*\r\nConnection: close\r\n\r\n", path, strings.Split(host, ":")[0])
 	if _, err := io.WriteString(conn, req); err != nil {
 		return "", err
 	}

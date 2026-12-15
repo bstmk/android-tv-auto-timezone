@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="mk.bst.tzauto"
-    android:versionCode="1"
-    android:versionName="1.0">
+    android:versionCode="5"
+    android:versionName="1.4">
     <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="34" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.INTERNET" />
@@ -19,7 +19,8 @@
         <receiver
             android:name=".BootReceiver"
             android:exported="true"
-            android:directBootAware="true">
+            android:directBootAware="true"
+        android:extractNativeLibs="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
@@ -29,11 +30,16 @@
         <receiver
             android:name=".RunNowReceiver"
             android:exported="true"
-            android:directBootAware="true">
+            android:directBootAware="true"
+        android:extractNativeLibs="true">
             <intent-filter>
                 <action android:name="mk.bst.tzauto.RUN_NOW" />
             </intent-filter>
         </receiver>
+        <receiver
+            android:name=".NetReceiver"
+            android:exported="false"
+            android:directBootAware="true" />
         <service
             android:name=".TzJobService"
             android:permission="android.permission.BIND_JOB_SERVICE"

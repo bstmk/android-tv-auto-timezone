@@ -124,7 +124,7 @@ func adbShell(addr string, key *rsa.PrivateKey, pubPath, command string, offerKe
 				return "", fmt.Errorf("rejected key and cannot offer public key: %w", err)
 			}
 			pubBytes = append(append([]byte{}, bytesTrimRight(pubBytes)...), 0)
-			_ = conn.SetDeadline(time.Now().Add(90 * time.Second))
+			_ = conn.SetDeadline(time.Now().Add(offerWait))
 			if err := writePacket(conn, packet{cmd: aAUTH, arg0: authRSAPUBKEY, data: pubBytes}); err != nil {
 				return "", err
 			}

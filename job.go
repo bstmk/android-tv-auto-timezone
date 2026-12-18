@@ -95,6 +95,11 @@ type jobState struct {
 	DisconnectedSince int64            `json:"disconnected_since,omitempty"`
 	HotelTried        map[string]int64 `json:"hotel_tried,omitempty"`
 	HotelSuggested    []string         `json:"hotel_suggested,omitempty"`
+	HotelWifiBounced  map[string]int64 `json:"hotel_wifi_bounced,omitempty"`
+
+	LastGoodTimeMs     int64 `json:"last_good_time_ms,omitempty"`
+	LastClockFix       int64 `json:"last_clock_fix,omitempty"`
+	LastClockReconnect int64 `json:"last_clock_reconnect,omitempty"`
 }
 
 func loadState(path string) *jobState {
@@ -120,6 +125,11 @@ func saveState(path string, st *jobState) {
 	for k, v := range st.HotelTried {
 		if v < cut {
 			delete(st.HotelTried, k)
+		}
+	}
+	for k, v := range st.HotelWifiBounced {
+		if v < cut {
+			delete(st.HotelWifiBounced, k)
 		}
 	}
 	b, _ := json.Marshal(st)
@@ -433,6 +443,8 @@ type jobOpts struct {
 	skipDNS   bool
 	skipHotel bool
 	hotel     hotelOpts
+	skipClock bool
+	clockOpts clockOpts
 }
 
 // runJob does one pass: captive-portal check, time zone fix when online,
@@ -442,10 +454,18 @@ func runJob(o jobOpts) int {
 	defer saveState(o.statePath, st)
 	code := 0
 
+	var clockRes clockResult
+	if !o.skipClock {
+		co := o.clockOpts
+		co.validated = o.validated
+		clockRes = handleClock(o.sh, st, co)
+	}
+
 	hotelWait := false
 	if !o.skipHotel {
 		h := o.hotel
 		h.validated = o.validated
+		h.clockJustFixed = clockRes.Fixed
 		hotelWait = handleHotel(o.sh, st, h)
 	}
 
@@ -515,7 +535,7 @@ func runJob(o jobOpts) int {
 			}
 		}
 	}
-	if code == 0 && hotelWait {
+	if code == 0 && (hotelWait || clockRes.Reconnected) {
 		code = exitHotelWait
 	}
 	return code

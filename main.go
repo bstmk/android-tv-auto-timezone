@@ -41,6 +41,11 @@ func main() {
 	hotelStatus := flag.String("hotel-status", "", "testing: file with fake `cmd wifi status` output")
 	hotelScan := flag.String("hotel-scan", "", "testing: file with fake `cmd wifi list-scan-results` output")
 	hotelSaved := flag.String("hotel-saved", "", "testing: file with fake `cmd wifi list-networks` output")
+	floorTime := flag.Int64("floor-time", 0, "minimum plausible Unix time in ms (max of build time and last saved time)")
+	elapsedMs := flag.Int64("elapsed", 0, "Android SystemClock.elapsedRealtime() in ms")
+	netTimeMs := flag.Int64("net-time", 0, "network-bound NTP/HTTP Unix time in ms")
+	netTimeElapsed := flag.Int64("net-time-elapsed", 0, "elapsedRealtime in ms when net-time was read")
+	netTimeSource := flag.String("net-time-source", "", "source of net-time (ntp:... or http:...)")
 	ow := flag.Duration("offer-wait", 90*time.Second, "how long to wait for the key prompt to be accepted")
 	flag.Parse()
 	offerWait = *ow
@@ -69,13 +74,20 @@ func main() {
 			}
 			return
 		case "job":
+			copts := clockOpts{
+				floorMs:          *floorTime,
+				elapsedMs:        *elapsedMs,
+				netTimeMs:        *netTimeMs,
+				netTimeElapsedMs: *netTimeElapsed,
+				netTimeSource:    *netTimeSource,
+			}
 			os.Exit(runJob(jobOpts{statePath: *statePath, probes: probes, sh: sh, clock: stickClock, noOpen: *dryOpen,
-				validated: *validated, netDNS: extraDNS, hotel: hopts,
+				validated: *validated, netDNS: extraDNS, hotel: hopts, clockOpts: copts,
 				tzFix: func() error { return tzLoop(*keyPath, *adbAddr, *forceAdb, *offerKey, 3*time.Minute) }}))
 		case "tidy":
-			os.Exit(runJob(jobOpts{statePath: *statePath, probes: probes, sh: sh, clock: stickClock, noOpen: true, forceTidy: true, skipDNS: true, skipHotel: true}))
+			os.Exit(runJob(jobOpts{statePath: *statePath, probes: probes, sh: sh, clock: stickClock, noOpen: true, forceTidy: true, skipDNS: true, skipHotel: true, skipClock: true}))
 		case "portal":
-			os.Exit(runJob(jobOpts{statePath: *statePath, probes: probes, sh: sh, clock: stickClock, noOpen: *dryOpen, skipTidy: true, skipDNS: true, skipHotel: true}))
+			os.Exit(runJob(jobOpts{statePath: *statePath, probes: probes, sh: sh, clock: stickClock, noOpen: *dryOpen, skipTidy: true, skipDNS: true, skipHotel: true, skipClock: true}))
 		case "hotel":
 			st := loadState(*statePath)
 			hopts.validated = *validated

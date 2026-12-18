@@ -15,6 +15,9 @@ import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
 import android.os.Build;
+import android.os.SystemClock;
+import java.util.ArrayList;
+import java.util.List;
 import android.util.Log;
 import java.net.InetAddress;
 import java.io.BufferedReader;
@@ -109,6 +112,13 @@ public class TzJobService extends JobService {
             NetworkCapabilities nc = cm.getNetworkCapabilities(n);
             if (nc != null && !nc.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
                     && nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                return n;
+            }
+        }
+        for (Network n : cm.getAllNetworks()) {
+            NetworkCapabilities nc = cm.getNetworkCapabilities(n);
+            if (nc != null && !nc.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                    && nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
                 return n;
             }
         }
@@ -272,7 +282,7 @@ public class TzJobService extends JobService {
                 Log.i("TzAuto", "network changed: " + sp.getString("lastSig", "") + " -> " + sig);
             }
             synchronized (LOCK) {
-                code = runHelper();
+                code = runHelper(id);
                 sp.edit().putString("lastSig", netSignature(this)).apply();
             }
             if (code == EXIT_PORTAL) {
@@ -294,7 +304,7 @@ public class TzJobService extends JobService {
         }
     }
 
-    private int runHelper() throws Exception {
+    private int runHelper(int jobId) throws Exception {
         File dir = getFilesDir();
         File bin = new File(getApplicationInfo().nativeLibraryDir, "libtzauto.so");
         File key = new File(dir, "adbkey");
@@ -304,8 +314,61 @@ public class TzJobService extends JobService {
         if (!bin.exists()) {
             throw new java.io.FileNotFoundException("missing " + bin.getAbsolutePath());
         }
-        ProcessBuilder pb = new ProcessBuilder(bin.getAbsolutePath(), "--mode", "job",
-                "--key", key.getAbsolutePath(), "--dns", dnsServers(), "--validated", validated(this));
+
+        ClockSync.recordTimeIfValid(this, false);
+        long floorMs = ClockSync.floorTimeMs(this);
+        long nowMs = System.currentTimeMillis();
+        long elapsedMs = SystemClock.elapsedRealtime();
+        String val = validated(this);
+        Network net = null;
+        if (Build.VERSION.SDK_INT >= 23) {
+            try {
+                ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+                if (cm != null) {
+                    net = primaryNetwork(cm);
+                }
+            } catch (Exception ignored) {
+            }
+        }
+
+        // Fetch time directly on the Wi-Fi network (even when unvalidated) on boot,
+        // network change, unvalidated Wi-Fi, RUN_NOW, or whenever the clock is behind floor.
+        ClockSync.NetTime nt = null;
+        boolean shouldCheckNet = (net != null) && (nowMs < floorMs || !"yes".equals(val)
+                || jobId == JOB_ONCE || jobId == JOB_NET);
+        if (shouldCheckNet) {
+            nt = ClockSync.fetchNetworkTime(net, floorMs);
+            if (nt != null) {
+                Log.i("TzAuto", "clock: fetched network time via " + nt.source + " (" + nt.unixMs + ")");
+            } else {
+                Log.i("TzAuto", "clock: network time fetch unavailable (using floor " + floorMs + ")");
+            }
+        }
+
+        List<String> cmd = new ArrayList<>();
+        cmd.add(bin.getAbsolutePath());
+        cmd.add("--mode");
+        cmd.add("job");
+        cmd.add("--key");
+        cmd.add(key.getAbsolutePath());
+        cmd.add("--dns");
+        cmd.add(dnsServers());
+        cmd.add("--validated");
+        cmd.add(val);
+        cmd.add("--floor-time");
+        cmd.add(Long.toString(floorMs));
+        cmd.add("--elapsed");
+        cmd.add(Long.toString(elapsedMs));
+        if (nt != null) {
+            cmd.add("--net-time");
+            cmd.add(Long.toString(nt.unixMs));
+            cmd.add("--net-time-elapsed");
+            cmd.add(Long.toString(nt.elapsedMs));
+            cmd.add("--net-time-source");
+            cmd.add(nt.source);
+        }
+
+        ProcessBuilder pb = new ProcessBuilder(cmd);
         pb.redirectErrorStream(true);
         pb.directory(dir);
         Process p = pb.start();
@@ -316,6 +379,22 @@ public class TzJobService extends JobService {
         }
         int code = p.waitFor();
         Log.i("TzAuto", "helper exit " + code);
+
+        // Java-side fallback if clock was badly wrong and still wrong (e.g. local ADB unauthorized).
+        long targetMs = nt != null ? nt.unixMs : (nowMs < floorMs ? floorMs : 0L);
+        if (targetMs > 0L) {
+            long afterMs = System.currentTimeMillis();
+            boolean stillWrong = nt != null
+                    ? Math.abs(afterMs - nt.unixMs) > 120_000L
+                    : afterMs < floorMs;
+            if (stillWrong) {
+                ClockSync.toggleAutoTimeJava(this);
+            }
+            if (!"yes".equals(val) && net != null) {
+                ClockSync.reportConnectivity(this, net);
+            }
+        }
+        ClockSync.recordTimeIfValid(this, false);
         return code;
     }
 

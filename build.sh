@@ -215,12 +215,14 @@ done < <(find "$RES_FLAT" -name '*.flat' | sort)
   --manifest android/AndroidManifest.xml \
   --min-sdk-version 21 \
   --target-sdk-version 34 \
-  --version-code 5 \
-  --version-name 1.4 \
+  --version-code 6 \
+  --version-name 1.5 \
   --auto-add-overlay \
   --java "$OUT/java" \
   "${FLATS[@]}"
 
+mkdir -p "$OUT/java/mk/bst/tzauto"
+printf 'package mk.bst.tzauto;\npublic final class BuildInfo {\n    public static final long BUILD_TIME_MS = %s000L;\n}\n' "$(date -u +%s)" > "$OUT/java/mk/bst/tzauto/BuildInfo.java"
 find android/src -name '*.java' > "$OUT/sources.list"
 find "$OUT/java" -name '*.java' >> "$OUT/sources.list" || true
 javac --release 11 -Xlint:-options -cp "$ANDROID_JAR" -d "$OUT/classes" @"$OUT/sources.list"

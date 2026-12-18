@@ -32,6 +32,7 @@ const (
 	hotelSavedWait   = 3 * time.Minute  // a saved network in range gets this long before we step in
 	hotelFollowupFor = 10 * time.Minute // quick re-checks for this long after a disconnect
 	hotelJoinWait    = 45 * time.Second
+	hotelBounceEvery = 15 * time.Minute // rate-limit Wi-Fi bounce for disabled saved hotel networks
 )
 
 // Exit code the Java side uses to schedule a ~1 min follow-up while the stick
@@ -179,7 +180,8 @@ type hotelOpts struct {
 	statusFile string // testing: read wifi status from a file
 	scanFile   string // testing: read scan results from a file
 	savedFile  string // testing: read saved networks from a file
-	now        func() time.Time
+	now            func() time.Time
+	clockJustFixed bool
 }
 
 // handleHotel runs before the portal check. It returns true when the Java side
@@ -191,6 +193,9 @@ func handleHotel(sh shellFn, st *jobState, o hotelOpts) bool {
 	}
 	if st.HotelTried == nil {
 		st.HotelTried = map[string]int64{}
+	}
+	if st.HotelWifiBounced == nil {
+		st.HotelWifiBounced = map[string]int64{}
 	}
 	stamp := func() string { return stickTime(now()).Format("2006-01-02 15:04:05") }
 	read := func(file, cmd string) (string, error) {
@@ -229,6 +234,11 @@ func handleHotel(sh shellFn, st *jobState, o hotelOpts) bool {
 		return false
 	}
 
+	if o.clockJustFixed {
+		st.HotelTried = map[string]int64{}
+		st.HotelSuggested = nil
+	}
+
 	first := st.DisconnectedSince == 0
 	if first {
 		st.DisconnectedSince = now().Unix()
@@ -265,9 +275,46 @@ func handleHotel(sh shellFn, st *jobState, o hotelOpts) bool {
 	savedOut, _ := read(o.savedFile, "cmd wifi list-networks")
 	saved := parseSavedSSIDs(savedOut)
 	for _, ap := range aps {
-		if saved[ap.SSID] && since < hotelSavedWait {
+		if saved[ap.SSID] && !o.clockJustFixed && since < hotelSavedWait {
 			logf("hotel: saved network %q is in range; letting Android join it (disconnected %s)", ap.SSID, since.Round(time.Second))
 			return true
+		}
+	}
+
+	// If a saved open hotel network is in range and Android gave up on it (e.g.
+	// disabled after a no-internet failure before the clock synced), cycle Wi-Fi
+	// once (rate-limited) without forgetting any saved network so Android clears
+	// temporary selection blocklists and re-tries auto-join.
+	if savedHotel, ok := pickHotel(aps, func(ssid string) bool {
+		if !saved[ssid] {
+			return true
+		}
+		t := st.HotelWifiBounced[ssid]
+		return t != 0 && now().Sub(time.Unix(t, 0)) < hotelBounceEvery
+	}); ok && (o.clockJustFixed || since >= hotelSavedWait) {
+		if o.dryRun {
+			stickLog(sh, hotelLogPath, fmt.Sprintf("%s DRY RUN would cycle Wi-Fi to retry saved hotel network %q (%d dBm)", stamp(), savedHotel.SSID, savedHotel.RSSI))
+			st.HotelWifiBounced[savedHotel.SSID] = now().Unix()
+		} else {
+			st.HotelWifiBounced[savedHotel.SSID] = now().Unix()
+			_, rcOff, errOff := sh("cmd wifi set-wifi-enabled disabled")
+			hotelSleep(2 * time.Second)
+			_, rcOn, errOn := sh("cmd wifi set-wifi-enabled enabled")
+			if errOff == nil && rcOff == 0 && errOn == nil && rcOn == 0 {
+				stickLog(sh, hotelLogPath, fmt.Sprintf("%s cycled Wi-Fi to retry saved hotel network %q (%d dBm)", stamp(), savedHotel.SSID, savedHotel.RSSI))
+				for i := 0; i < int(hotelJoinWait/(3*time.Second)); i++ {
+					hotelSleep(3 * time.Second)
+					ws, err = status()
+					if err == nil && ws.Connected {
+						stickLog(sh, hotelLogPath, fmt.Sprintf("%s reconnected to saved hotel network %q", stamp(), ws.SSID))
+						st.DisconnectedSince = 0
+						hotelSleep(3 * time.Second) // DHCP
+						return true
+					}
+				}
+			} else {
+				logf("hotel: Wi-Fi cycle for %q failed: off=(%d,%v) on=(%d,%v)", savedHotel.SSID, rcOff, errOff, rcOn, errOn)
+			}
 		}
 	}
 
@@ -276,11 +323,13 @@ func handleHotel(sh shellFn, st *jobState, o hotelOpts) bool {
 		suggested[s] = true
 	}
 	ap, ok := pickHotel(aps, func(ssid string) bool {
-		if suggested[ssid] {
-			return true // already handed to Android; don't push it again
-		}
 		t := st.HotelTried[ssid]
-		return t != 0 && now().Sub(time.Unix(t, 0)) < hotelRetryEvery
+		if t != 0 && now().Sub(time.Unix(t, 0)) < hotelRetryEvery {
+			return true
+		}
+		// Allow re-suggesting a previously suggested hotel network once the retry
+		// cooldown has passed (e.g. if Android dropped or disabled it earlier).
+		return suggested[ssid] && t == 0
 	})
 	if !ok {
 		var seen []string
@@ -304,12 +353,17 @@ func handleHotel(sh shellFn, st *jobState, o hotelOpts) bool {
 		return followup
 	}
 	st.HotelTried[ap.SSID] = now().Unix()
+	if suggested[ap.SSID] {
+		_, _, _ = sh("cmd wifi remove-suggestion " + shQuote(ap.SSID) + " -l")
+	}
 	out, rc, err := sh(cmd)
 	if err != nil || rc != 0 {
 		stickLog(sh, hotelLogPath, fmt.Sprintf("%s join %q FAILED: rc=%d err=%v %s", stamp(), ap.SSID, rc, err, strings.TrimSpace(out)))
 		return followup
 	}
-	st.HotelSuggested = append(st.HotelSuggested, ap.SSID)
+	if !suggested[ap.SSID] {
+		st.HotelSuggested = append(st.HotelSuggested, ap.SSID)
+	}
 	stickLog(sh, hotelLogPath, fmt.Sprintf("%s joining open hotel network %q (%d dBm)", stamp(), ap.SSID, ap.RSSI))
 
 	for i := 0; i < int(hotelJoinWait/(3*time.Second)); i++ {

@@ -192,3 +192,51 @@ func TestJobReturnsHotelWait(t *testing.T) {
 		t.Fatalf("code %d", code)
 	}
 }
+
+func TestHandleHotelRetriesSavedDisabledNetworkAfterClockFix(t *testing.T) {
+	origSleep := hotelSleep
+	hotelSleep = func(time.Duration) {}
+	defer func() { hotelSleep = origSleep }()
+
+	now := time.Date(2026, 12, 18, 6, 0, 0, 0, time.UTC)
+	st := &jobState{
+		HotelTried:     map[string]int64{"Westin_Guest": now.Add(-2 * time.Minute).Unix()},
+		HotelSuggested: []string{"Westin_Guest"},
+	}
+	var cmds []string
+	reconnected := false
+	sh := func(cmd string) (string, int, error) {
+		cmds = append(cmds, cmd)
+		switch cmd {
+		case "cmd wifi status":
+			if reconnected {
+				return "Wifi is enabled\nWifi is connected to \"Westin_Guest\"\n", 0, nil
+			}
+			return "Wifi is enabled\nSupplicant state: DISCONNECTED\n", 0, nil
+		case "cmd wifi list-scan-results":
+			return "BSSID Frequency RSSI Age(sec) SSID Flags\n18:4b:0d:8a:ac:6d 5300 -49 1 Westin_Guest [ESS]\n", 0, nil
+		case "cmd wifi list-networks":
+			return "Network Id SSID Security type\n21 Westin_Guest open\n", 0, nil
+		case "cmd wifi set-wifi-enabled enabled":
+			reconnected = true
+			return "", 0, nil
+		default:
+			return "", 0, nil
+		}
+	}
+
+	wait := handleHotel(sh, st, hotelOpts{
+		now:            func() time.Time { return now },
+		clockJustFixed: true,
+	})
+	if !wait {
+		t.Fatalf("expected followup=true after reconnecting to Westin_Guest")
+	}
+	joined := strings.Join(cmds, "\n")
+	if !strings.Contains(joined, "cmd wifi set-wifi-enabled disabled") || !strings.Contains(joined, "cmd wifi set-wifi-enabled enabled") {
+		t.Fatalf("expected Wi-Fi cycle to retry disabled saved hotel network, cmds:\n%s", joined)
+	}
+	if strings.Contains(joined, "forget-network") {
+		t.Fatalf("must NEVER call forget-network on saved networks, cmds:\n%s", joined)
+	}
+}

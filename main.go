@@ -234,6 +234,8 @@ func lookupTimezone(timeout time.Duration) (string, error) {
 		host, path, kind string
 	}
 	endpoints := []ep{
+		{"ipinfo.io:80", "/json", "worldtime"},
+		{"ipinfo.io:80", "/timezone", "line"},
 		{"ip-api.com:80", "/json/?fields=status,message,timezone", "ipapi"},
 		{"worldtimeapi.org:80", "/api/ip", "worldtime"},
 		{"ip-api.com:80", "/line/?fields=timezone", "line"},
